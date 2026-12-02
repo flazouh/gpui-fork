@@ -515,7 +515,7 @@ pub(super) fn replay_paint(replay: &mut Replay, window: &mut Window, cx: &mut Ap
                     true,
                     // A replay does not enter the hover groups the outer view's output set, so the check that an
                     // undeclared view passes here is the one a declared view skips elsewhere.
-                    false,
+                    None,
                     Some(&slot.prepaint.global_id),
                     &mut child.prepaint,
                     window,

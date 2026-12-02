@@ -9,7 +9,8 @@ use self::replay::{
 pub(crate) use self::replay::{PaintFrame, PrepaintFrame};
 use crate::{
     AnyElement, AnyWeakView, App, AvailableSpace, Bounds, ContentMask, EntityId, GlobalElementId,
-    PaintIndex, Pixels, PrepaintStateIndex, RetainedChunk, Scene, Size, TextStyle, Window,
+    GroupHitboxes, PaintIndex, Pixels, PrepaintStateIndex, RetainedChunk, Scene, Size, TextStyle,
+    Window, view::NoHoverGroup,
 };
 use collections::FxHashSet;
 use std::{
@@ -355,7 +356,7 @@ fn render_view(
 pub(crate) fn paint(
     entity_id: EntityId,
     global_id: &GlobalElementId,
-    reads_no_hover_group: bool,
+    reads_no_hover_group: Option<NoHoverGroup>,
     prepaint: &mut ViewPrepaint,
     window: &mut Window,
     cx: &mut App,
@@ -369,12 +370,22 @@ pub(crate) fn paint(
         let paint_start = window.paint_index();
         match &mut prepaint.0 {
             Outcome::Rendered(element) => {
+                if let Some(_declared) = &reads_no_hover_group {
+                    GroupHitboxes::enter_declared(
+                        #[cfg(debug_assertions)]
+                        _declared.source,
+                        cx,
+                    );
+                }
                 let own_reads =
                     state.paint_into_own_scene(paint_start.clone(), window, cx, |window, cx| {
                         with_refreshing(window, |window| {
                             cx.with_read_scope(|cx| element.paint(window, cx)).1
                         })
                     });
+                if reads_no_hover_group.is_some() {
+                    GroupHitboxes::leave_declared(cx);
+                }
                 state.own_reads.extend(own_reads);
             }
             Outcome::Reused { paint } => window.reuse_paint_except_scene(paint.clone()),
@@ -392,7 +403,7 @@ pub(crate) fn paint(
         let base = record_paint(
             entity_id,
             slot_start..paint_end.clone(),
-            reads_no_hover_group,
+            reads_no_hover_group.is_some(),
             window,
             cx,
         );
