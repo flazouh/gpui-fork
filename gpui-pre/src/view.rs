@@ -269,6 +269,7 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
+    reads_no_hover_group: bool,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
 }
@@ -281,6 +282,7 @@ impl<V: View> ViewElement<V> {
         ViewElement {
             entity_id,
             cached_style: None,
+            reads_no_hover_group: false,
             view: Some(view),
             #[cfg(debug_assertions)]
             source: core::panic::Location::caller(),
@@ -298,6 +300,16 @@ impl<V: View> ViewElement<V> {
     /// entity-backed by construction.
     pub(crate) fn cached(mut self, style: StyleRefinement) -> Self {
         self.cached_style = Some(style);
+        self
+    }
+
+    /// Declares that nothing this cached view draws reads a hover group: no `group_hover` or `group_active`, and no
+    /// hitbox of a group an element around it set. Off unless called.
+    ///
+    /// A cached view drawn inside a hover group is otherwise never carried over around by the view that draws it, because
+    /// a replay would paint it outside the group it may read. A view that declares this is carried over.
+    pub fn reads_no_hover_group(mut self) -> Self {
+        self.reads_no_hover_group = true;
         self
     }
 }
@@ -400,6 +412,7 @@ impl<V: View> Element for ViewElement<V> {
             paint_view(
                 entity_id,
                 self.cached_style.is_some(),
+                self.reads_no_hover_group,
                 global_id,
                 element,
                 window,
@@ -499,6 +512,7 @@ fn prepaint_component(
 pub(crate) fn paint_view(
     entity_id: EntityId,
     cached: bool,
+    reads_no_hover_group: bool,
     global_id: Option<&GlobalElementId>,
     prepaint: &mut ViewPrepaint,
     window: &mut Window,
@@ -507,7 +521,7 @@ pub(crate) fn paint_view(
     window.with_rendered_view(entity_id, |window| {
         let caching_disabled = window.is_inspector_picking(cx);
         if cached && !caching_disabled {
-            retained_view::paint(entity_id, global_id.unwrap(), prepaint, window, cx);
+            retained_view::paint(entity_id, global_id.unwrap(), reads_no_hover_group, prepaint, window, cx);
         } else if let Some(element) = prepaint.rendered_element() {
             element.paint(window, cx);
         }

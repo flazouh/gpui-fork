@@ -229,10 +229,13 @@ impl PaintFrame {
 
     /// Whether a view painted now sits in nothing a replay would not set again: an image cache, a group painted
     /// into a scene of its own, or a hover group whose hitbox the view may read.
-    fn restores(&self, window: &Window, cx: &mut App) -> bool {
+    ///
+    /// A view that declares it reads no hover group ([`ViewElement::reads_no_hover_group`]) may stand in a hover group the
+    /// outer view's own output sets again when it is replayed.
+    fn restores(&self, window: &Window, cx: &mut App, reads_no_hover_group: bool) -> bool {
         self.image_caches == window.image_cache_stack.len()
             && self.group_depth == window.group_depth
-            && self.hover_groups == GroupHitboxes::active(cx)
+            && (reads_no_hover_group || self.hover_groups == GroupHitboxes::active(cx))
     }
 }
 
@@ -273,6 +276,7 @@ pub(super) fn record_prepaint(
 pub(super) fn record_paint(
     entity_id: EntityId,
     range: Range<PaintIndex>,
+    reads_no_hover_group: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> PaintIndex {
@@ -281,7 +285,7 @@ pub(super) fn record_paint(
     };
     let base = outer.new_start.clone();
     let paint = outer
-        .restores(window, cx)
+        .restores(window, cx, reads_no_hover_group)
         .then(|| relative(range, &base))
         .flatten()
         .map(|range| SlotPaint {
@@ -509,6 +513,9 @@ pub(super) fn replay_paint(replay: &mut Replay, window: &mut Window, cx: &mut Ap
                 view::paint_view(
                     slot.prepaint.entity_id,
                     true,
+                    // A replay does not enter the hover groups the outer view's output set, so the check that an
+                    // undeclared view passes here is the one a declared view skips elsewhere.
+                    false,
                     Some(&slot.prepaint.global_id),
                     &mut child.prepaint,
                     window,

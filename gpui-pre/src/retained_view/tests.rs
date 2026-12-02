@@ -78,6 +78,7 @@ struct Pane {
     log: Log,
     header_reads_first_row: bool,
     rows_in_hover_group: bool,
+    rows_declare_no_hover_group: bool,
     changes_rows_when_it_renders: bool,
 }
 
@@ -116,8 +117,14 @@ impl Render for Pane {
                     .flex_col()
                     .when(self.rows_in_hover_group, |rows| rows.group("rows"))
                     .children(self.rows.iter().map(|row| {
-                        row.clone()
-                            .cached(StyleRefinement::default().w_full().h(px(ROW_HEIGHT)))
+                        let row = row
+                            .clone()
+                            .cached(StyleRefinement::default().w_full().h(px(ROW_HEIGHT)));
+                        if self.rows_declare_no_hover_group {
+                            row.reads_no_hover_group()
+                        } else {
+                            row
+                        }
                     })),
             )
     }
@@ -601,6 +608,55 @@ fn a_pane_with_rows_in_a_hover_group_renders(cx: &mut TestAppContext) {
     );
     h.click_row(2);
     assert_eq!(h.clicks(), ["row2"]);
+}
+
+#[gpui::test]
+fn a_pane_replays_around_rows_in_a_hover_group_that_declare_they_read_none(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::with_pane(cx, |pane| {
+        pane.rows_in_hover_group = true;
+        pane.rows_declare_no_hover_group = true;
+    });
+    let pane_renders = h.pane_renders();
+    let row_renders = h.row_renders();
+    for _ in 0..3 {
+        h.bump_row(2);
+    }
+    assert_eq!(
+        h.pane_renders(),
+        pane_renders,
+        "the pane replayed around a row that declared it reads no hover group"
+    );
+    let mut expected = row_renders;
+    expected[2] += 3;
+    assert_eq!(
+        h.row_renders(),
+        expected,
+        "only the notified row rendered, once a notify"
+    );
+    h.click_row(2);
+    h.click_row(5);
+    assert_eq!(h.clicks(), ["row2", "row5"]);
+}
+
+#[gpui::test]
+fn a_row_that_does_not_declare_it_reads_no_hover_group_still_has_its_pane_render(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::with_pane(cx, |pane| {
+        pane.rows_in_hover_group = true;
+        pane.rows_declare_no_hover_group = false;
+    });
+    let pane_renders = h.pane_renders();
+    for _ in 0..3 {
+        h.bump_row(2);
+    }
+    assert_eq!(
+        h.pane_renders(),
+        pane_renders + 3,
+        "the pane rendered for each notify of a row in a hover group that did not declare it"
+    );
 }
 
 #[gpui::test]

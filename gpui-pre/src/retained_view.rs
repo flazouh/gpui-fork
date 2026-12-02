@@ -355,6 +355,7 @@ fn render_view(
 pub(crate) fn paint(
     entity_id: EntityId,
     global_id: &GlobalElementId,
+    reads_no_hover_group: bool,
     prepaint: &mut ViewPrepaint,
     window: &mut Window,
     cx: &mut App,
@@ -388,7 +389,13 @@ pub(crate) fn paint(
         }
 
         let paint_end = window.paint_index();
-        let base = record_paint(entity_id, slot_start..paint_end.clone(), window, cx);
+        let base = record_paint(
+            entity_id,
+            slot_start..paint_end.clone(),
+            reads_no_hover_group,
+            window,
+            cx,
+        );
         state.painted = relative(paint_start..paint_end, &base).map(|range| FrameOutput {
             range,
             frame: window.frame_number,
