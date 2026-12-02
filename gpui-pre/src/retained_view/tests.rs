@@ -23,6 +23,10 @@ struct Row {
     renders: usize,
     focus: FocusHandle,
     log: Log,
+    /// Reads the hover group `rows` that the pane around it sets.
+    reads_pane_group: bool,
+    /// Sets a hover group of its own and reads it.
+    reads_own_group: bool,
 }
 
 impl Render for Row {
@@ -35,6 +39,13 @@ impl Render for Row {
             .bg(rgb(0x204060))
             .track_focus(&self.focus)
             .on_click(move |_, _, _| log.borrow_mut().push(format!("row{index}")))
+            .when(self.reads_pane_group, |row| {
+                row.group_hover("rows", |style| style.bg(rgb(0x335577)))
+            })
+            .when(self.reads_own_group, |row| {
+                row.group("own")
+                    .child(div().group_hover("own", |style| style.bg(rgb(0x335577))))
+            })
             .child(format!("row {index}: {}", self.label))
     }
 }
@@ -78,6 +89,9 @@ struct Pane {
     log: Log,
     header_reads_first_row: bool,
     rows_in_hover_group: bool,
+    rows_declare_no_hover_group: bool,
+    rows_read_pane_group: bool,
+    rows_read_own_group: bool,
     changes_rows_when_it_renders: bool,
 }
 
@@ -116,8 +130,14 @@ impl Render for Pane {
                     .flex_col()
                     .when(self.rows_in_hover_group, |rows| rows.group("rows"))
                     .children(self.rows.iter().map(|row| {
-                        row.clone()
-                            .cached(StyleRefinement::default().w_full().h(px(ROW_HEIGHT)))
+                        let row = row
+                            .clone()
+                            .cached(StyleRefinement::default().w_full().h(px(ROW_HEIGHT)));
+                        if self.rows_declare_no_hover_group {
+                            row.reads_no_hover_group()
+                        } else {
+                            row
+                        }
                     })),
             )
     }
@@ -216,6 +236,8 @@ impl Harness {
                         renders: 0,
                         focus: cx.focus_handle(),
                         log: log.clone(),
+                        reads_pane_group: false,
+                        reads_own_group: false,
                     })
                 })
                 .collect();
@@ -228,6 +250,16 @@ impl Harness {
                 configure(&mut pane);
                 pane
             });
+            let (reads_pane_group, reads_own_group) = {
+                let pane = pane.read(cx);
+                (pane.rows_read_pane_group, pane.rows_read_own_group)
+            };
+            for row in &rows {
+                row.update(cx, |row, _| {
+                    row.reads_pane_group = reads_pane_group;
+                    row.reads_own_group = reads_own_group;
+                });
+            }
             let shell = shell.then(|| {
                 cx.new(|_| Shell {
                     pane: pane.clone(),
@@ -601,6 +633,92 @@ fn a_pane_with_rows_in_a_hover_group_renders(cx: &mut TestAppContext) {
     );
     h.click_row(2);
     assert_eq!(h.clicks(), ["row2"]);
+}
+
+#[gpui::test]
+fn a_pane_replays_around_rows_in_a_hover_group_that_declare_they_read_none(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::with_pane(cx, |pane| {
+        pane.rows_in_hover_group = true;
+        pane.rows_declare_no_hover_group = true;
+    });
+    let pane_renders = h.pane_renders();
+    let row_renders = h.row_renders();
+    for _ in 0..3 {
+        h.bump_row(2);
+    }
+    assert_eq!(
+        h.pane_renders(),
+        pane_renders,
+        "the pane replayed around a row that declared it reads no hover group"
+    );
+    let mut expected = row_renders;
+    expected[2] += 3;
+    assert_eq!(
+        h.row_renders(),
+        expected,
+        "only the notified row rendered, once a notify"
+    );
+    h.click_row(2);
+    h.click_row(5);
+    assert_eq!(h.clicks(), ["row2", "row5"]);
+}
+
+#[gpui::test]
+fn a_row_that_does_not_declare_it_reads_no_hover_group_still_has_its_pane_render(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::with_pane(cx, |pane| {
+        pane.rows_in_hover_group = true;
+        pane.rows_declare_no_hover_group = false;
+    });
+    let pane_renders = h.pane_renders();
+    let row_renders = h.row_renders();
+    for _ in 0..3 {
+        h.bump_row(2);
+    }
+    assert_eq!(
+        h.pane_renders(),
+        pane_renders + 3,
+        "the pane rendered for each notify of a row in a hover group that did not declare it"
+    );
+    assert_eq!(
+        h.row_renders(),
+        row_renders.iter().map(|renders| renders + 3).collect::<Vec<_>>(),
+        "each pane render rendered every row inside it, notified or not"
+    );
+}
+
+#[cfg(debug_assertions)]
+#[gpui::test]
+#[should_panic(expected = "declared it reads no hover group")]
+fn a_row_that_declares_it_reads_no_hover_group_and_reads_its_panes_fails_in_debug(
+    cx: &mut TestAppContext,
+) {
+    Harness::with_pane(cx, |pane| {
+        pane.rows_in_hover_group = true;
+        pane.rows_declare_no_hover_group = true;
+        pane.rows_read_pane_group = true;
+    });
+}
+
+#[gpui::test]
+fn a_row_that_declares_it_reads_no_hover_group_may_read_one_it_sets_itself(
+    cx: &mut TestAppContext,
+) {
+    let mut h = Harness::with_pane(cx, |pane| {
+        pane.rows_in_hover_group = true;
+        pane.rows_declare_no_hover_group = true;
+        pane.rows_read_own_group = true;
+    });
+    let pane_renders = h.pane_renders();
+    h.bump_row(2);
+    assert_eq!(
+        h.pane_renders(),
+        pane_renders,
+        "a row that reads only its own group is carried over around, as any declared row"
+    );
 }
 
 #[gpui::test]

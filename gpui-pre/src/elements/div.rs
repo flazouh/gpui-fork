@@ -4056,24 +4056,57 @@ fn handle_tooltip_check_visible_and_update(
 
 #[derive(Default)]
 pub(crate) struct GroupHitboxes {
-    hitboxes: HashMap<SharedString, SmallVec<[HitboxId; 1]>>,
+    hitboxes: HashMap<SharedString, SmallVec<[(HitboxId, u64); 1]>>,
     active: usize,
+    /// How many groups were pushed so far: a group pushed later has a greater number.
+    pushed: u64,
+    /// The cached views that declared they read no hover group and are painting, innermost last.
+    declared: SmallVec<[DeclaredScope; 2]>,
+}
+
+/// A cached view that declared it reads no hover group, while it paints: the groups pushed before it started are not its own.
+struct DeclaredScope {
+    /// Only the debug assert in [`GroupHitboxes::get`] reads it.
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    pushed_at_start: u64,
+    #[cfg(debug_assertions)]
+    source: &'static core::panic::Location<'static>,
 }
 
 impl Global for GroupHitboxes {}
 
 impl GroupHitboxes {
+    /// The innermost group named `name`. In debug builds, a cached view that declared it reads no hover group fails here when
+    /// it reads a group an element around it pushed.
     pub fn get(name: &SharedString, cx: &mut App) -> Option<HitboxId> {
-        cx.default_global::<Self>()
+        let groups = cx.default_global::<Self>();
+        let (hitbox_id, pushed) = groups
             .hitboxes
             .get(name)
             .and_then(|bounds_stack| bounds_stack.last())
-            .cloned()
+            .copied()?;
+        #[cfg(debug_assertions)]
+        if let Some(scope) = groups.declared.last() {
+            debug_assert!(
+                pushed >= scope.pushed_at_start,
+                "a cached view declared it reads no hover group, and it read the hover group {name:?} that an element around it \
+                 set; declared at {}",
+                scope.source
+            );
+        }
+        let _ = pushed;
+        Some(hitbox_id)
     }
 
     pub fn push(name: SharedString, hitbox_id: HitboxId, cx: &mut App) {
         let groups = cx.default_global::<Self>();
-        groups.hitboxes.entry(name).or_default().push(hitbox_id);
+        let pushed = groups.pushed;
+        groups.pushed += 1;
+        groups
+            .hitboxes
+            .entry(name)
+            .or_default()
+            .push((hitbox_id, pushed));
         groups.active += 1;
     }
 
@@ -4085,6 +4118,24 @@ impl GroupHitboxes {
 
     pub fn active(cx: &mut App) -> usize {
         cx.default_global::<Self>().active
+    }
+
+    /// A cached view that declared it reads no hover group starts to paint.
+    pub(crate) fn enter_declared(
+        #[cfg(debug_assertions)] source: &'static core::panic::Location<'static>,
+        cx: &mut App,
+    ) {
+        let groups = cx.default_global::<Self>();
+        let pushed_at_start = groups.pushed;
+        groups.declared.push(DeclaredScope {
+            pushed_at_start,
+            #[cfg(debug_assertions)]
+            source,
+        });
+    }
+
+    pub(crate) fn leave_declared(cx: &mut App) {
+        cx.default_global::<Self>().declared.pop();
     }
 }
 
