@@ -1,6 +1,7 @@
 //! Motion a monochrome sprite carries with it, which the renderer plays by itself: no view renders, nothing is laid
-//! out and no new scene is painted for a step of it. The window presents the scene it has, every
-//! [`ACTIVE_SPRITE_INTERVAL`] while it is the active window and every [`INACTIVE_SPRITE_INTERVAL`] while it is not.
+//! out and no new scene is painted for a step of it. The window presents the scene it has: while it is the active
+//! window, every [`ACTIVE_SPRITE_INTERVAL`], or every display tick while the scene holds an animation that asks for the
+//! display's rate; while it is not, every [`INACTIVE_SPRITE_INTERVAL`].
 //!
 //! Only the Metal renderer plays it. Ask [`Window::animates_sprites`](crate::Window::animates_sprites), and move the
 //! content another way where it says no.
@@ -63,6 +64,8 @@ pub fn sweep_profile() -> SweepProfile {
 
 const SPIN: u32 = 1;
 const SWEEP_KIND: u32 = 2;
+/// A sweep the window presents on every display tick. The shader reads any kind but [`SPIN`] as a sweep.
+const SWEEP_AT_DISPLAY_RATE: u32 = 3;
 const STEPS: u32 = 1 << 10;
 const PERIOD_UNIT_MS: u128 = 10;
 
@@ -86,6 +89,17 @@ impl SpriteAnimation {
     /// where across the content the sprite is, from 0 to 1. See [`SweepProfile`].
     pub fn sweep(period: Duration, elapsed: Duration, at: f32) -> Self {
         Self::new(SWEEP_KIND, at, period, elapsed, sprite_clock())
+    }
+
+    /// A [`SpriteAnimation::sweep`] that moves at the display's rate: the whole window presents on every display tick
+    /// while it is the active one and holds such a sprite, so keep it for what the reader is watching.
+    pub fn sweep_at_display_rate(period: Duration, elapsed: Duration, at: f32) -> Self {
+        Self::new(SWEEP_AT_DISPLAY_RATE, at, period, elapsed, sprite_clock())
+    }
+
+    /// Whether the sprite asks for the display's rate.
+    pub fn is_at_display_rate(self) -> bool {
+        self.0 & 3 == SWEEP_AT_DISPLAY_RATE
     }
 
     /// Whether the sprite stands still.
