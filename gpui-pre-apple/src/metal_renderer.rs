@@ -7,6 +7,7 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
+    SweepProfile, sprite_clock, sweep_profile,
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
     PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
 };
@@ -1132,6 +1133,19 @@ impl MetalRenderer {
             instance_bindings.monochrome_sprites.offset as u64,
         );
         command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(&texture));
+        // Whole milliseconds, so a sprite's phase stays exact however long the app runs. It wraps after 49 days.
+        let clock = sprite_clock().as_millis() as u32;
+        command_encoder.set_vertex_bytes(
+            SpriteInputIndex::AnimationClock as u64,
+            mem::size_of_val(&clock) as u64,
+            &clock as *const u32 as *const _,
+        );
+        let sweep = sweep_profile();
+        command_encoder.set_vertex_bytes(
+            SpriteInputIndex::SweepProfile as u64,
+            mem::size_of_val(&sweep) as u64,
+            &sweep as *const SweepProfile as *const _,
+        );
 
         command_encoder.draw_primitives_instanced_base_instance(
             metal::MTLPrimitiveType::Triangle,
@@ -1663,6 +1677,8 @@ enum SpriteInputIndex {
     ViewportSize = 2,
     AtlasTextureSize = 3,
     AtlasTexture = 4,
+    AnimationClock = 5,
+    SweepProfile = 6,
 }
 
 #[repr(C)]

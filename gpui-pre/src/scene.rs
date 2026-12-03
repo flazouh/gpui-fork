@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Hsla, Pixels,
-    Point, Radians, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    Point, Radians, ScaledPixels, Size, SpriteAnimation, bounds_tree::BoundsTree, point,
 };
 use std::{
     fmt::Debug,
@@ -89,6 +89,8 @@ pub struct SceneSummary {
     pub has_groups: bool,
     /// Whether the scene holds a path.
     pub has_paths: bool,
+    /// Whether the scene holds a sprite that moves by itself ([`SpriteAnimation`]).
+    pub has_animations: bool,
     /// Whether a group of the scene filters what is under it ([`GroupEffects::backdrop`]).
     pub has_backdrop_group: bool,
 }
@@ -274,6 +276,10 @@ impl Scene {
         self.summary
     }
 
+    fn has_own_animations(&self) -> bool {
+        self.monochrome_sprites.iter().any(|sprite| !sprite.animation.is_still())
+    }
+
     fn summarize(&self) -> SceneSummary {
         let chunks = || self.retained_chunks.iter().map(|chunk| chunk.scene.summary);
         SceneSummary {
@@ -285,7 +291,9 @@ impl Scene {
                 + self.subpixel_sprites.len()
                 + self.polychrome_sprites.len()
                 + chunks().map(|chunk| chunk.primitive_count).sum::<usize>(),
-            is_translation_invariant: self.paths.is_empty()
+            // A sprite that moves is not the same pixels twice, so what holds one is never kept in a texture.
+            is_translation_invariant: !self.has_own_animations()
+                && self.paths.is_empty()
                 && self.surfaces.is_empty()
                 && self.groups.is_empty()
                 && self.subpixel_sprites.is_empty()
@@ -300,6 +308,7 @@ impl Scene {
                 && chunks().all(|chunk| chunk.is_translation_invariant),
             has_groups: !self.groups.is_empty() || chunks().any(|chunk| chunk.has_groups),
             has_paths: !self.paths.is_empty() || chunks().any(|chunk| chunk.has_paths),
+            has_animations: self.has_own_animations() || chunks().any(|chunk| chunk.has_animations),
             has_backdrop_group: self
                 .groups
                 .iter()
@@ -1156,7 +1165,7 @@ impl Default for TransformationMatrix {
 #[expect(missing_docs)]
 pub struct MonochromeSprite {
     pub order: DrawOrder,
-    pub pad: u32,
+    pub animation: SpriteAnimation,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub color: Hsla,
