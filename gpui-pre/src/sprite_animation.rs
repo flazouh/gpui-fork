@@ -1,6 +1,6 @@
 //! Motion a monochrome sprite carries with it, which the renderer plays by itself: no view renders, nothing is laid
-//! out and no new scene is painted for a step of it. The window presents the scene it has, on every display frame
-//! while it is the active window and every [`INACTIVE_SPRITE_INTERVAL`] while it is not.
+//! out and no new scene is painted for a step of it. The window presents the scene it has, every
+//! [`ACTIVE_SPRITE_INTERVAL`] while it is the active window and every [`INACTIVE_SPRITE_INTERVAL`] while it is not.
 //!
 //! Only the Metal renderer plays it. Ask [`Window::animates_sprites`](crate::Window::animates_sprites), and move the
 //! content another way where it says no.
@@ -9,6 +9,10 @@ use std::{
     sync::{LazyLock, OnceLock},
     time::{Duration, Instant},
 };
+
+/// How often the active window presents a scene with animated sprites: 30 times a second on a display of 60 or 120 Hz.
+/// Each present costs about the same CPU whatever the display, and a spinner or a shimmer looks no smoother above it.
+pub const ACTIVE_SPRITE_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 30);
 
 /// How often a window that is not active presents a scene with animated sprites.
 pub const INACTIVE_SPRITE_INTERVAL: Duration = Duration::from_millis(250);
