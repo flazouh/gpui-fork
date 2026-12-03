@@ -1226,7 +1226,9 @@ pub struct Window {
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
     /// Whether the last drawn scene holds sprites that move by themselves and the renderer plays them.
-    animating: Rc<Cell<bool>>,
+    /// How often the active window presents the scene it has while a sprite on it moves by itself, `None` while none
+    /// does. Zero is every display tick.
+    animating: Rc<Cell<Option<Duration>>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1603,7 +1605,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
-        let animating = Rc::new(Cell::new(false));
+        let animating = Rc::new(Cell::new(None::<Duration>));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1809,18 +1811,19 @@ impl Window {
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
-                // A scene with sprites that move is presented again at its own rate, below the display's, and now and
-                // then behind another window.
-                let sprite_interval = if active.get() {
-                    ACTIVE_SPRITE_INTERVAL
-                } else {
-                    INACTIVE_SPRITE_INTERVAL
-                };
+                // A scene with sprites that move is presented again at the rate they ask for, and now and then behind
+                // another window.
                 // A display tick comes a little early or late: one within a quarter of a 60 Hz frame counts.
-                let animation_due = animating.get()
-                    && last_animation_present.is_none_or(|at| {
-                        now.duration_since(at) + Duration::from_millis(4) >= sprite_interval
-                    });
+                let animation_due = animating.get().is_some_and(|interval| {
+                    let interval = if active.get() {
+                        interval
+                    } else {
+                        INACTIVE_SPRITE_INTERVAL
+                    };
+                    last_animation_present.is_none_or(|at| {
+                        now.duration_since(at) + Duration::from_millis(4) >= interval
+                    })
+                });
                 if animation_due {
                     last_animation_present = Some(now);
                 }
@@ -1854,7 +1857,7 @@ impl Window {
                 // A platform may stop its frame source when nothing asks for a frame, so the reasons to present
                 // without drawing ask too.
                 let keeps_presenting =
-                    animating.get() || input_rate_tracker.borrow_mut().is_high_rate();
+                    animating.get().is_some() || input_rate_tracker.borrow_mut().is_high_rate();
 
                 handle
                     .update(&mut cx, |_, window, _| {
@@ -3455,8 +3458,15 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        let summary = self.rendered_frame.scene.summary();
         self.animating.set(
-            self.rendered_frame.scene.summary().has_animations && self.animates_sprites(),
+            (summary.has_animations && self.animates_sprites()).then(|| {
+                if summary.has_display_rate_animations {
+                    Duration::ZERO
+                } else {
+                    ACTIVE_SPRITE_INTERVAL
+                }
+            }),
         );
 
         #[cfg(feature = "profiler")]
