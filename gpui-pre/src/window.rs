@@ -5,6 +5,7 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::{
+    INACTIVE_SPRITE_INTERVAL, SpriteAnimation,
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, TooltipAnchor, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
@@ -1181,6 +1182,7 @@ pub struct Window {
     pub(crate) rendered_entity_stack: Vec<EntityId>,
     pub(crate) element_offset_stack: Vec<Point<Pixels>>,
     pub(crate) element_opacity: f32,
+    sprite_animation: SpriteAnimation,
     pub(crate) content_mask_stack: Vec<ContentMask<Pixels>>,
     pub(crate) requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
@@ -1223,6 +1225,8 @@ pub struct Window {
         SubscriberSet<(), Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// Whether the last drawn scene holds sprites that move by themselves and the renderer plays them.
+    animating: Rc<Cell<bool>>,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1599,6 +1603,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
+        let animating = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1712,6 +1717,8 @@ impl Window {
             let invalidator = invalidator.clone();
             let active = active.clone();
             let needs_present = needs_present.clone();
+            let animating = animating.clone();
+            let mut last_animation_present: Option<Instant> = None;
             let next_frame_callbacks = next_frame_callbacks.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
@@ -1801,7 +1808,19 @@ impl Window {
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
+                // A scene with sprites that move is presented again on every display frame of the active window,
+                // and now and then behind it.
+                let animation_due = animating.get()
+                    && (active.get()
+                        || last_animation_present.is_none_or(|at| {
+                            now.duration_since(at) >= INACTIVE_SPRITE_INTERVAL
+                        }));
+                if animation_due {
+                    last_animation_present = Some(now);
+                }
+
                 let needs_present = request_frame_options.require_presentation
+                    || animation_due
                     || needs_present.get()
                     || input_rate_tracker.borrow_mut().is_high_rate();
 
@@ -2050,6 +2069,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             element_opacity: 1.0,
+            sprite_animation: SpriteAnimation::STILL,
             requested_autoscroll: None,
             last_text_input_configuration: None,
             focused_text_input_active: false,
@@ -2084,6 +2104,7 @@ impl Window {
             visibility_observers: SubscriberSet::new(),
             hovered,
             needs_present,
+            animating,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -3422,6 +3443,9 @@ impl Window {
             self.refresh();
         }
         self.needs_present.set(true);
+        self.animating.set(
+            self.rendered_frame.scene.summary().has_animations && self.animates_sprites(),
+        );
 
         #[cfg(feature = "profiler")]
         {
@@ -4051,6 +4075,25 @@ impl Window {
         let result = f(self);
         self.element_offset_stack.pop();
         result
+    }
+
+    /// Gives `animation` to every monochrome sprite `f` paints: its glyphs and SVGs. The renderer then plays it with
+    /// no new frame drawn. Where [`Window::animates_sprites`] says no, the sprites stand still.
+    pub fn with_sprite_animation<R>(
+        &mut self,
+        animation: SpriteAnimation,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint();
+        let previous = mem::replace(&mut self.sprite_animation, animation);
+        let result = f(self);
+        self.sprite_animation = previous;
+        result
+    }
+
+    /// Whether this window's renderer plays [`SpriteAnimation`]s.
+    pub fn animates_sprites(&self) -> bool {
+        self.platform_window.animates_sprites()
     }
 
     pub(crate) fn with_element_opacity<R>(
@@ -4900,7 +4943,7 @@ impl Window {
             } else {
                 self.next_frame.scene.insert_primitive(MonochromeSprite {
                     order: 0,
-                    pad: 0,
+                    animation: self.sprite_animation,
                     bounds,
                     content_mask,
                     color: color.opacity(element_opacity),
@@ -4987,7 +5030,7 @@ impl Window {
             };
             sprites.push(MonochromeSprite {
                 order: 0,
-                pad: 0,
+                animation: self.sprite_animation,
                 bounds: Bounds {
                     origin: integer_origin + raster_bounds.origin.map(Into::into),
                     size: tile.bounds.size.map(Into::into),
@@ -5137,7 +5180,7 @@ impl Window {
 
         self.next_frame.scene.insert_primitive(MonochromeSprite {
             order: 0,
-            pad: 0,
+            animation: self.sprite_animation,
             bounds: final_bounds,
             content_mask,
             color: color.opacity(element_opacity),

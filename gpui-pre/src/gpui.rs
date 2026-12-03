@@ -50,6 +50,7 @@ mod retained_view;
 mod scene;
 mod shared_uri;
 mod spring;
+mod sprite_animation;
 mod style;
 mod styled;
 mod subscription;
@@ -110,6 +111,7 @@ pub use gpui_macros::{
     AppContext, IntoElement, Render, VisualContext, bench, property_test, register_action, test,
 };
 pub use spring::*;
+pub use sprite_animation::*;
 
 /// Defines a Criterion benchmark group for benchmarks annotated with [`gpui::bench`].
 ///

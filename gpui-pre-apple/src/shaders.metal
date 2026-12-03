@@ -632,6 +632,47 @@ struct MonochromeSpriteFragmentInput {
   float4 clip_distance;
 };
 
+// gpui's `SweepProfile`.
+struct SpriteSweep {
+  float floor_alpha;
+  float rise;
+  float peak;
+  float fall;
+};
+
+// How far into its period a sprite's animation is, from 0 to 1: see gpui's `SpriteAnimation` for the bits.
+static float animation_progress(uint animation, uint clock_ms) {
+  uint period_ms = ((animation >> 22) & 1023u) * 10u;
+  float phase = float((animation >> 12) & 1023u) / 1024.;
+  return fract(float(clock_ms % period_ms) / float(period_ms) + phase);
+}
+
+// `transformation`, after a turn of `angle` radians clockwise about `centre` (y points down).
+static TransformationMatrix turned(TransformationMatrix transformation, float2 centre, float angle) {
+  float c = cos(angle);
+  float s = sin(angle);
+  float2 shift = float2(centre.x - (c * centre.x - s * centre.y), centre.y - (s * centre.x + c * centre.y));
+  TransformationMatrix result;
+  for (int row = 0; row < 2; row++) {
+    float x = transformation.rotation_scale[row][0];
+    float y = transformation.rotation_scale[row][1];
+    result.rotation_scale[row][0] = x * c + y * s;
+    result.rotation_scale[row][1] = -x * s + y * c;
+    result.translation[row] = x * shift.x + y * shift.y + transformation.translation[row];
+  }
+  return result;
+}
+
+static float sweep_alpha(SpriteSweep sweep, float at, float progress) {
+  float along = fract((at + 1. - 2. * progress) / 2.);
+  float light = 0.;
+  if (along > sweep.rise && along < sweep.fall) {
+    light = along <= sweep.peak ? (along - sweep.rise) / (sweep.peak - sweep.rise)
+                                : (sweep.fall - along) / (sweep.fall - sweep.peak);
+  }
+  return sweep.floor_alpha + (1. - sweep.floor_alpha) * light;
+}
+
 vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
     uint unit_vertex_id [[vertex_id]], uint sprite_id [[instance_id]],
     constant float2 *unit_vertices [[buffer(SpriteInputIndex_Vertices)]],
@@ -639,15 +680,30 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
     constant Size_DevicePixels *viewport_size
     [[buffer(SpriteInputIndex_ViewportSize)]],
     constant Size_DevicePixels *atlas_size
-    [[buffer(SpriteInputIndex_AtlasTextureSize)]]) {
+    [[buffer(SpriteInputIndex_AtlasTextureSize)]],
+    constant uint *animation_clock [[buffer(SpriteInputIndex_AnimationClock)]],
+    constant SpriteSweep *sweep [[buffer(SpriteInputIndex_SweepProfile)]]) {
   float2 unit_vertex = unit_vertices[unit_vertex_id];
   MonochromeSprite sprite = sprites[sprite_id];
-  float4 device_position =
-      to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport_size);
-  float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
-                                                 sprite.content_mask.bounds, sprite.transformation);
-  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+  TransformationMatrix transformation = sprite.transformation;
   float4 color = hsla_to_rgba(sprite.color);
+  uint kind = sprite.animation & 3u;
+  if (kind != 0u) {
+    float progress = animation_progress(sprite.animation, *animation_clock);
+    if (kind == 1u) {
+      float2 centre = float2(sprite.bounds.origin.x + sprite.bounds.size.width / 2.,
+                             sprite.bounds.origin.y + sprite.bounds.size.height / 2.);
+      transformation = turned(transformation, centre, 2. * M_PI_F * progress);
+    } else {
+      float at = float((sprite.animation >> 2) & 1023u) / 1023.;
+      color.a *= sweep_alpha(*sweep, at, progress);
+    }
+  }
+  float4 device_position =
+      to_device_position_transformed(unit_vertex, sprite.bounds, transformation, viewport_size);
+  float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
+                                                 sprite.content_mask.bounds, transformation);
+  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
   return MonochromeSpriteVertexOutput{
       device_position,
       tile_position,
