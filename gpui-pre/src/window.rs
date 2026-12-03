@@ -5,7 +5,7 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::{
-    INACTIVE_SPRITE_INTERVAL, SpriteAnimation,
+    ACTIVE_SPRITE_INTERVAL, INACTIVE_SPRITE_INTERVAL, SpriteAnimation,
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, TooltipAnchor, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
@@ -1808,13 +1808,18 @@ impl Window {
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
-                // A scene with sprites that move is presented again on every display frame of the active window,
-                // and now and then behind it.
+                // A scene with sprites that move is presented again at its own rate, below the display's, and now and
+                // then behind another window.
+                let sprite_interval = if active.get() {
+                    ACTIVE_SPRITE_INTERVAL
+                } else {
+                    INACTIVE_SPRITE_INTERVAL
+                };
+                // A display tick comes a little early or late: one within a quarter of a 60 Hz frame counts.
                 let animation_due = animating.get()
-                    && (active.get()
-                        || last_animation_present.is_none_or(|at| {
-                            now.duration_since(at) >= INACTIVE_SPRITE_INTERVAL
-                        }));
+                    && last_animation_present.is_none_or(|at| {
+                        now.duration_since(at) + Duration::from_millis(4) >= sprite_interval
+                    });
                 if animation_due {
                     last_animation_present = Some(now);
                 }
