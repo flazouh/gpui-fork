@@ -99,3 +99,38 @@ impl SpriteAnimation {
         Self(kind | (at << 2) | (phase << 12) | ((period as u32) << 22))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shader's arithmetic on the packed word, as a fraction of the period.
+    fn progress(word: u32, clock_ms: u64) -> f64 {
+        let period = u64::from((word >> 22) & 1023) * 10;
+        let phase = f64::from((word >> 12) & 1023) / 1024.;
+        ((clock_ms % period) as f64 / period as f64 + phase).fract()
+    }
+
+    #[test]
+    fn the_shader_reads_the_time_the_motion_is_at() {
+        for period in [1000, 2500] {
+            for elapsed in [0, 999, 12_345, 987_654_321] {
+                for clock in [0, 7, 86_400_000] {
+                    let animation = SpriteAnimation::new(
+                        SWEEP_KIND,
+                        0.5,
+                        Duration::from_millis(period),
+                        Duration::from_millis(elapsed),
+                        Duration::from_millis(clock),
+                    );
+                    for later in [0, 333, 10_000] {
+                        let want = ((elapsed + later) % period) as f64 / period as f64;
+                        let off = (progress(animation.0, clock + later) - want).abs();
+                        // Ten bits of phase: within a thousandth of the period.
+                        assert!(off.min(1. - off) < 1. / 1000.);
+                    }
+                }
+            }
+        }
+    }
+}
