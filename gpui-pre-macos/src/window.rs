@@ -82,6 +82,10 @@ use std::{
 
 const WINDOW_STATE_IVAR: &str = "windowState";
 
+/// Display ticks with no frame asked for before a window leaves its display link: about 50 ms at 120 Hz and 100 ms at
+/// 60 Hz, so a run of frames keeps the link and a caret's blink does not.
+const PARK_AFTER_TICKS: u32 = 6;
+
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
 static mut WINDOW_CLASS: *const Class = ptr::null();
@@ -665,6 +669,8 @@ struct MacWindowState {
     cursor_style: CursorStyle,
     cursor_visible: Arc<AtomicBool>,
     frame_source: Option<WindowFrameSource>,
+    /// Display ticks since a frame was last asked for. At [`PARK_AFTER_TICKS`] the window leaves the display link.
+    quiet_ticks: u32,
     renderer: renderer::Renderer,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
@@ -851,6 +857,23 @@ impl MacWindowState {
             .get_or_insert_with(|| WindowFrameSource::new(data, step))
             .start(display_id)
             .log_err();
+    }
+
+    /// Asks for a frame. A window that left the display link joins it again, and its first frame does not wait for the
+    /// next tick.
+    fn want_frame(&mut self) {
+        self.quiet_ticks = 0;
+        let ticking = self.frame_source.as_ref().is_some_and(WindowFrameSource::is_running);
+        if ticking || self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Stays off the link while the window is covered: the occlusion change joins it.
+        self.start_display_link();
+        if let Some(frame_source) = self.frame_source.as_ref()
+            && frame_source.is_running()
+        {
+            frame_source.request_now();
+        }
     }
 
     fn stop_display_link(&mut self) {
@@ -1098,6 +1121,7 @@ impl MacWindow {
                 cursor_style: CursorStyle::Arrow,
                 cursor_visible,
                 frame_source: None,
+                quiet_ticks: 0,
                 renderer: renderer::new_renderer(
                     renderer_context,
                     native_window as *mut _,
@@ -2009,6 +2033,19 @@ impl PlatformWindow for MacWindow {
                 .styleMask()
                 .contains(NSWindowStyleMask::NSFullScreenWindowMask)
         }
+    }
+
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        let state = Arc::downgrade(&self.0);
+        Some(Rc::new(move || {
+            if let Some(state) = state.upgrade() {
+                state.lock().want_frame();
+            }
+        }))
+    }
+
+    fn schedule_frame(&self) {
+        self.0.lock().want_frame();
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
@@ -3326,9 +3363,15 @@ extern "C" fn step(view: *mut c_void) {
     let mut lock = window_state.lock();
 
     if let Some(mut callback) = lock.request_frame_callback.take() {
+        lock.quiet_ticks = lock.quiet_ticks.saturating_add(1);
         drop(lock);
         callback(Default::default());
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        lock.request_frame_callback = Some(callback);
+        // Nothing asked for a frame for a while: an idle window costs no ticks. See `want_frame`.
+        if lock.quiet_ticks >= PARK_AFTER_TICKS {
+            lock.stop_display_link();
+        }
     }
 }
 

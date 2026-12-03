@@ -262,6 +262,16 @@ impl WindowFrameSource {
         Ok(())
     }
 
+    /// Whether this source is on its display's link.
+    pub fn is_running(&self) -> bool {
+        self.registration.is_some()
+    }
+
+    /// Asks for a frame on the main queue's next turn, without a display tick.
+    pub fn request_now(&self) {
+        self.frame_requests.merge_data(1);
+    }
+
     pub fn stop(&mut self) {
         if let Some((display_id, subscriber_id)) = self.registration.take() {
             unsubscribe(display_id, subscriber_id);

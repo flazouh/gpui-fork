@@ -1743,6 +1743,7 @@ impl Window {
                 if draw_in_progress() {
                     log::debug!("deferring re-entrant window draw request");
                     deferred_force_render |= request_frame_options.force_render;
+                    invalidator.wake_platform();
                     return;
                 }
                 // Take the deferred flag first: `||` short-circuits, and leaving
@@ -1845,10 +1846,16 @@ impl Window {
                         .log_err();
                 }
 
+                // A platform may stop its frame source when nothing asks for a frame, so the reasons to present
+                // without drawing ask too.
+                let keeps_presenting =
+                    animating.get() || input_rate_tracker.borrow_mut().is_high_rate();
+
                 handle
                     .update(&mut cx, |_, window, _| {
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
+                            || keeps_presenting
                         {
                             window.platform_window.schedule_frame();
                         }
