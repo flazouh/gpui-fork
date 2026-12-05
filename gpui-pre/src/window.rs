@@ -5,7 +5,7 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::{
-    ACTIVE_SPRITE_INTERVAL, INACTIVE_SPRITE_INTERVAL, SpriteAnimation,
+    INACTIVE_SPRITE_INTERVAL, SpriteAnimation,
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, TooltipAnchor, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
@@ -89,6 +89,12 @@ pub const DEFAULT_ADDITIONAL_WINDOW_SIZE: Size<Pixels> = Size {
     width: Pixels(900.),
     height: Pixels(750.),
 };
+
+/// The display interval a window assumes until its platform has measured one.
+const FALLBACK_DISPLAY_INTERVAL: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// How much a draw weighs in [`Window::draw_cost`].
+const DRAW_COST_WEIGHT: f64 = 0.2;
 
 /// Represents the two different phases when dispatching events.
 #[derive(Default, Copy, Clone, Debug, Eq, PartialEq)]
@@ -1225,10 +1231,11 @@ pub struct Window {
         SubscriberSet<(), Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
-    /// Whether the last drawn scene holds sprites that move by themselves and the renderer plays them.
-    /// How often the active window presents the scene it has while a sprite on it moves by itself, `None` while none
-    /// does. Zero is every display tick.
-    animating: Rc<Cell<Option<Duration>>>,
+    /// Whether the last drawn scene holds sprites that move by themselves and the renderer plays them: the active
+    /// window then presents the scene it has on every display tick.
+    animating: Rc<Cell<bool>>,
+    /// What a draw of this window has cost lately, smoothed ([`Window::draw_cost`]).
+    draw_cost: Duration,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     pub(crate) input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -1605,7 +1612,7 @@ impl Window {
         profiler::journal::record_window_visibility(handle.window_id(), visibility);
         let hovered = Rc::new(Cell::new(platform_window.is_hovered()));
         let needs_present = Rc::new(Cell::new(false));
-        let animating = Rc::new(Cell::new(None::<Duration>));
+        let animating = Rc::new(Cell::new(false));
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
@@ -1811,19 +1818,15 @@ impl Window {
                 // Keep presenting if input was recently arriving at a high rate (>= 60fps).
                 // Once high-rate input is detected, we sustain presentation for 1 second
                 // to prevent display underclocking during active input.
-                // A scene with sprites that move is presented again at the rate they ask for, and now and then behind
-                // another window.
+                // A scene with sprites that move is presented again on every display tick while its window is the
+                // active one, and now and then behind another window.
                 // A display tick comes a little early or late: one within a quarter of a 60 Hz frame counts.
-                let animation_due = animating.get().is_some_and(|interval| {
-                    let interval = if active.get() {
-                        interval
-                    } else {
-                        INACTIVE_SPRITE_INTERVAL
-                    };
-                    last_animation_present.is_none_or(|at| {
-                        now.duration_since(at) + Duration::from_millis(4) >= interval
-                    })
-                });
+                let animation_due = animating.get()
+                    && (active.get()
+                        || last_animation_present.is_none_or(|at| {
+                            now.duration_since(at) + Duration::from_millis(4)
+                                >= INACTIVE_SPRITE_INTERVAL
+                        }));
                 if animation_due {
                     last_animation_present = Some(now);
                 }
@@ -1842,7 +1845,9 @@ impl Window {
                                     // atlas tile references after a GPU device recovery.
                                     window.refresh();
                                 }
+                                let drew_at = Instant::now();
                                 let arena_clear_needed = window.draw(cx);
+                                window.note_draw_cost(drew_at.elapsed());
                                 window.present();
                                 arena_clear_needed.clear(cx);
                             })
@@ -1857,7 +1862,7 @@ impl Window {
                 // A platform may stop its frame source when nothing asks for a frame, so the reasons to present
                 // without drawing ask too.
                 let keeps_presenting =
-                    animating.get().is_some() || input_rate_tracker.borrow_mut().is_high_rate();
+                    animating.get() || input_rate_tracker.borrow_mut().is_high_rate();
 
                 handle
                     .update(&mut cx, |_, window, _| {
@@ -2120,6 +2125,7 @@ impl Window {
             hovered,
             needs_present,
             animating,
+            draw_cost: Duration::ZERO,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::new(handle.window_id())?,
@@ -3459,15 +3465,8 @@ impl Window {
         }
         self.needs_present.set(true);
         let summary = self.rendered_frame.scene.summary();
-        self.animating.set(
-            (summary.has_animations && self.animates_sprites()).then(|| {
-                if summary.has_display_rate_animations {
-                    Duration::ZERO
-                } else {
-                    ACTIVE_SPRITE_INTERVAL
-                }
-            }),
-        );
+        self.animating
+            .set(summary.has_animations && self.animates_sprites());
 
         #[cfg(feature = "profiler")]
         {
@@ -4116,6 +4115,30 @@ impl Window {
     /// Whether this window's renderer plays [`SpriteAnimation`]s.
     pub fn animates_sprites(&self) -> bool {
         self.platform_window.animates_sprites()
+    }
+
+    /// The time between two refreshes of the display this window is on, as the platform's frame source measures it:
+    /// 8.3 ms on a 120 Hz display, 16.7 ms on a 60 Hz one. A window whose platform has not measured it yet (its first
+    /// frame, or a platform with no frame source) says 60 Hz.
+    pub fn display_interval(&self) -> Duration {
+        self.platform_window
+            .display_refresh_interval()
+            .unwrap_or(FALLBACK_DISPLAY_INTERVAL)
+    }
+
+    /// What a draw of this window (layout, prepaint and paint, not the present) has cost lately: the mean of the last
+    /// few, each weighing 20%. Zero before the first draw. A motion that costs a draw to move compares it with
+    /// [`Window::display_interval`] to choose how often to ask for one.
+    pub fn draw_cost(&self) -> Duration {
+        self.draw_cost
+    }
+
+    pub(crate) fn note_draw_cost(&mut self, cost: Duration) {
+        self.draw_cost = if self.draw_cost.is_zero() {
+            cost
+        } else {
+            self.draw_cost.mul_f64(1. - DRAW_COST_WEIGHT) + cost.mul_f64(DRAW_COST_WEIGHT)
+        };
     }
 
     pub(crate) fn with_element_opacity<R>(

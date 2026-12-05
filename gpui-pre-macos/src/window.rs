@@ -2156,6 +2156,14 @@ impl PlatformWindow for MacWindow {
         true
     }
 
+    fn display_refresh_interval(&self) -> Option<std::time::Duration> {
+        self.0
+            .lock()
+            .frame_source
+            .as_ref()
+            .and_then(WindowFrameSource::refresh_interval)
+    }
+
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
         self.0.lock().renderer.sprite_atlas().clone()
     }

@@ -91,8 +91,6 @@ pub struct SceneSummary {
     pub has_paths: bool,
     /// Whether the scene holds a sprite that moves by itself ([`SpriteAnimation`]).
     pub has_animations: bool,
-    /// Whether one of them asks to be presented on every display tick.
-    pub has_display_rate_animations: bool,
     /// Whether a group of the scene filters what is under it ([`GroupEffects::backdrop`]).
     pub has_backdrop_group: bool,
 }
@@ -311,11 +309,6 @@ impl Scene {
             has_groups: !self.groups.is_empty() || chunks().any(|chunk| chunk.has_groups),
             has_paths: !self.paths.is_empty() || chunks().any(|chunk| chunk.has_paths),
             has_animations: self.has_own_animations() || chunks().any(|chunk| chunk.has_animations),
-            has_display_rate_animations: self
-                .monochrome_sprites
-                .iter()
-                .any(|sprite| sprite.animation.is_at_display_rate())
-                || chunks().any(|chunk| chunk.has_display_rate_animations),
             has_backdrop_group: self
                 .groups
                 .iter()
