@@ -962,6 +962,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn animates_sprites(&self) -> bool {
         false
     }
+    /// The time between two refreshes of the display the window is on, once the platform's frame source has measured
+    /// it; `None` when it has not, or has no frame source.
+    fn display_refresh_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
 

@@ -59,7 +59,11 @@ use gpui_util::ResultExt;
 use std::{
     collections::{BTreeMap, btree_map},
     ffi::c_void,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
@@ -81,6 +85,8 @@ impl Registry {
 struct DisplayEntry {
     link: sys::DisplayLink,
     running: bool,
+    /// The time between two refreshes of the display in nanoseconds, as the last tick of the link said; 0 before the first.
+    refresh_nanos: Arc<AtomicU64>,
     subscribers: Vec<(SubscriberId, DispatchRetained<DispatchSource>)>,
 }
 
@@ -119,7 +125,7 @@ fn debug_assert_main_thread() {
 unsafe extern "C" fn display_link_output_callback(
     _display_link_out: *mut sys::CVDisplayLink,
     _current_time: *const sys::CVTimeStamp,
-    _output_time: *const sys::CVTimeStamp,
+    output_time: *const sys::CVTimeStamp,
     _flags_in: i64,
     _flags_out: *mut i64,
     display_id: *mut c_void,
@@ -127,6 +133,9 @@ unsafe extern "C" fn display_link_output_callback(
     let display_id = display_id as usize as CGDirectDisplayID;
     let registry = lock_registry();
     if let Some(entry) = registry.displays.get(&display_id) {
+        if let Some(nanos) = unsafe { output_time.as_ref() }.and_then(sys::CVTimeStamp::refresh_nanos) {
+            entry.refresh_nanos.store(nanos, Ordering::Relaxed);
+        }
         for (_, frame_requests) in &entry.subscribers {
             frame_requests.merge_data(1);
         }
@@ -137,7 +146,7 @@ unsafe extern "C" fn display_link_output_callback(
 fn subscribe(
     display_id: CGDirectDisplayID,
     frame_requests: DispatchRetained<DispatchSource>,
-) -> Result<SubscriberId> {
+) -> Result<(SubscriberId, Arc<AtomicU64>)> {
     debug_assert_main_thread();
 
     let needs_link = !lock_registry().displays.contains_key(&display_id);
@@ -154,7 +163,7 @@ fn subscribe(
         None
     };
 
-    let (subscriber_id, link_to_start) = {
+    let (subscriber_id, refresh_nanos, link_to_start) = {
         let mut registry = lock_registry();
         let registry = &mut *registry;
         let subscriber_id = SubscriberId(registry.next_subscriber_id);
@@ -167,6 +176,7 @@ fn subscribe(
             (btree_map::Entry::Vacant(vacant), Some(link)) => vacant.insert(DisplayEntry {
                 link,
                 running: false,
+                refresh_nanos: Arc::new(AtomicU64::new(0)),
                 subscribers: Vec::new(),
             }),
             (btree_map::Entry::Vacant(_), None) => {
@@ -176,6 +186,7 @@ fn subscribe(
             }
         };
         entry.subscribers.push((subscriber_id, frame_requests));
+        let refresh_nanos = entry.refresh_nanos.clone();
         let link_to_start = if entry.running {
             None
         } else {
@@ -184,7 +195,7 @@ fn subscribe(
             // happen after the lock is released.
             Some(entry.link.clone())
         };
-        (subscriber_id, link_to_start)
+        (subscriber_id, refresh_nanos, link_to_start)
     };
 
     if let Some(mut link) = link_to_start {
@@ -198,7 +209,7 @@ fn subscribe(
         }
     }
 
-    Ok(subscriber_id)
+    Ok((subscriber_id, refresh_nanos))
 }
 
 fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
@@ -231,6 +242,7 @@ fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
 pub struct WindowFrameSource {
     frame_requests: DispatchRetained<DispatchSource>,
     registration: Option<(CGDirectDisplayID, SubscriberId)>,
+    refresh_nanos: Option<Arc<AtomicU64>>,
 }
 
 impl WindowFrameSource {
@@ -252,14 +264,22 @@ impl WindowFrameSource {
         Self {
             frame_requests,
             registration: None,
+            refresh_nanos: None,
         }
     }
 
     pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
         self.stop();
-        let subscriber_id = subscribe(display_id, self.frame_requests.clone())?;
+        let (subscriber_id, refresh_nanos) = subscribe(display_id, self.frame_requests.clone())?;
         self.registration = Some((display_id, subscriber_id));
+        self.refresh_nanos = Some(refresh_nanos);
         Ok(())
+    }
+
+    /// The time between two refreshes of the display this source last ran on, once its link has ticked.
+    pub fn refresh_interval(&self) -> Option<Duration> {
+        let nanos = self.refresh_nanos.as_ref()?.load(Ordering::Relaxed);
+        (nanos > 0).then(|| Duration::from_nanos(nanos))
     }
 
     /// Whether this source is on its display's link.
@@ -337,6 +357,19 @@ mod sys {
         pub smpte_time: CVSMPTETime,
         pub flags: u64,
         pub reserved: u64,
+    }
+
+    impl CVTimeStamp {
+        /// The refresh period of the display this stamp is for, in nanoseconds, when the stamp says one.
+        pub(crate) fn refresh_nanos(&self) -> Option<u64> {
+            if self.flags & kCVTimeStampVideoRefreshPeriodValid == 0
+                || self.video_time_scale <= 0
+                || self.video_refresh_period <= 0
+            {
+                return None;
+            }
+            Some((self.video_refresh_period as u128 * 1_000_000_000 / self.video_time_scale as u128) as u64)
+        }
     }
 
     pub type CVTimeStampFlags = u64;
