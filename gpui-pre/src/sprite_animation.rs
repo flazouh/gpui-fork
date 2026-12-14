@@ -1,6 +1,7 @@
 //! Motion a monochrome sprite carries with it, which the renderer plays by itself: no view renders, nothing is laid
 //! out and no new scene is painted for a step of it. The window presents the scene it has: while it is the active
-//! window, on every display tick; while it is not, every [`INACTIVE_SPRITE_INTERVAL`].
+//! window, on every display tick; while it is not, every [`INACTIVE_SPRITE_INTERVAL`]. A scene that holds only a blink is
+//! presented at the blink's toggles instead ([`SceneAnimation`]): it is the same pixels between them.
 //!
 //! Only the Metal renderer plays it. Ask [`Window::animates_sprites`](crate::Window::animates_sprites), and move the
 //! content another way where it says no.
@@ -99,11 +100,38 @@ const BLINK_BIT: u32 = 1 << 2;
 const SLIDE_REACH: u32 = (1 << 8) - 1;
 const SLIDE_WRAP_MS: u128 = STEPS as u128 * PERIOD_UNIT_MS;
 
+/// What the sprites of a scene ask of the window that presents it.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum SceneAnimation {
+    /// Nothing moves: the scene is presented when it changes.
+    #[default]
+    Still,
+    /// Only a blink, which changes at its toggles and between them is the same pixels: the window presents the scene
+    /// again at each toggle ([`SpriteAnimation::next_toggle`]) and at no other time.
+    Stepped(SpriteAnimation),
+    /// Something moves at every display tick: the window presents the scene on each.
+    Continuous,
+}
+
+impl SceneAnimation {
+    /// What a scene asks that holds what `self` and `other` ask. Two blinks that differ are two clocks: that is a
+    /// tick at a time, as a continuous one.
+    pub fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Still, x) | (x, Self::Still) => x,
+            (Self::Stepped(a), Self::Stepped(b)) if a == b => Self::Stepped(a),
+            _ => Self::Continuous,
+        }
+    }
+}
+
 /// What a sprite does by itself, as the shader reads it: from the lowest bit, 2 bits of kind, then 10 bits each of
 /// where along the content the sprite is, how far into its period the animation is when the clock is at zero, and the
 /// period in tens of milliseconds (at most 10.23 s). Zero is a sprite that stands still.
 ///
-/// Kind 3 has two forms, told by the bit after the kind. A blink (bit set) reads the period and phase as a spin does.
+/// Kind 3 has two forms, told by the bit after the kind. A blink (bit set) reads the period and phase as a spin does,
+/// and fills its bounds with its colour (the renderer samples the middle of its tile): see
+/// [`Window::paint_solid_sprite`](crate::Window::paint_solid_sprite).
 /// A slide reads: 8 bits of distance in device pixels and a bit for whether it arrives, then the start of the move in tens
 /// of milliseconds on the clock modulo 10.24 s, and the duration in tens of milliseconds.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
@@ -160,6 +188,35 @@ impl SpriteAnimation {
     /// Whether the sprite stands still.
     pub fn is_still(self) -> bool {
         self == Self::STILL
+    }
+
+    /// What a window that presents a scene holding this sprite owes it.
+    pub fn scene_animation(self) -> SceneAnimation {
+        if self.is_still() {
+            SceneAnimation::Still
+        } else if self.is_blink() {
+            SceneAnimation::Stepped(self)
+        } else {
+            SceneAnimation::Continuous
+        }
+    }
+
+    fn is_blink(self) -> bool {
+        self.0 & 3 == SLIDE_KIND && self.0 & BLINK_BIT != 0
+    }
+
+    /// For a blink: the time from `clock` to the next moment it shows or hides, a millisecond past it so a scene
+    /// presented then shows the new state. `None` for any other sprite.
+    pub fn next_toggle(self, clock: Duration) -> Option<Duration> {
+        if !self.is_blink() {
+            return None;
+        }
+        let period_ms = u64::from((self.0 >> 22) & 1023) * 10;
+        let phase = f64::from((self.0 >> 12) & 1023) / 1024.;
+        let into = (clock.as_millis() as u64 % period_ms) as f64 / period_ms as f64;
+        let progress = (into + phase).fract();
+        let left = if progress < 0.5 { 0.5 - progress } else { 1. - progress };
+        Some(Duration::from_secs_f64(left * period_ms as f64 / 1000.) + Duration::from_millis(1))
     }
 
     fn new(kind: u32, at: f32, period: Duration, elapsed: Duration, clock: Duration) -> Self {
@@ -252,5 +309,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_blink_asks_for_a_present_at_each_toggle_and_a_spin_for_every_tick() {
+        let blink = SpriteAnimation::blink_at(Duration::from_millis(1000), Duration::ZERO, Duration::from_millis(0));
+        assert_eq!(blink.scene_animation(), SceneAnimation::Stepped(blink));
+        let ms = |n| Duration::from_millis(n);
+        // Shown for the first half: the next change is the hide at 500 ms.
+        assert_eq!(blink.next_toggle(ms(0)), Some(ms(501)));
+        assert_eq!(blink.next_toggle(ms(200)), Some(ms(301)));
+        // Hidden for the second half: the next change is the show at 1000 ms.
+        assert_eq!(blink.next_toggle(ms(500)), Some(ms(501)));
+        assert_eq!(blink.next_toggle(ms(900)), Some(ms(101)));
+        assert_eq!(blink.next_toggle(ms(1000)), Some(ms(501)));
+        // A blink that began 300 ms before the clock's zero is 300 ms into its period there.
+        let early = SpriteAnimation::blink_at(Duration::from_millis(1000), ms(300), ms(0));
+        let left = early.next_toggle(ms(0)).unwrap().as_secs_f64() * 1000.;
+        assert!((left - 201.).abs() < 1.5, "the phase has 1/1024 of a period to count in: {left}");
+        let spin = SpriteAnimation::spin(Duration::from_secs(1), Duration::ZERO);
+        assert_eq!(spin.scene_animation(), SceneAnimation::Continuous);
+        assert_eq!(spin.next_toggle(ms(0)), None);
+        assert_eq!(SpriteAnimation::STILL.scene_animation(), SceneAnimation::Still);
+    }
+
+    #[test]
+    fn two_blinks_that_differ_are_asked_for_at_every_tick() {
+        let a = SpriteAnimation::blink_at(Duration::from_millis(1000), Duration::ZERO, Duration::ZERO).scene_animation();
+        let b = SpriteAnimation::blink_at(Duration::from_millis(1000), Duration::from_millis(250), Duration::ZERO).scene_animation();
+        assert_eq!(a.merge(a), a);
+        assert_eq!(SceneAnimation::Still.merge(a), a);
+        assert_eq!(a.merge(b), SceneAnimation::Continuous);
+        assert_eq!(a.merge(SceneAnimation::Continuous), SceneAnimation::Continuous);
     }
 }

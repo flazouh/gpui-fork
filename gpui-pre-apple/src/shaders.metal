@@ -746,7 +746,9 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
       to_device_position_transformed(unit_vertex, sprite.bounds, transformation, viewport_size);
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                  sprite.content_mask.bounds, transformation);
-  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+  // A blink fills its bounds: every corner reads the middle of its tile.
+  bool fills = kind == 3u && ((sprite.animation >> 2) & 1u) == 1u;
+  float2 tile_position = to_tile_position(fills ? float2(0.5, 0.5) : unit_vertex, sprite.tile, atlas_size);
   return MonochromeSpriteVertexOutput{
       device_position,
       tile_position,

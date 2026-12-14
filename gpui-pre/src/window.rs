@@ -5,7 +5,7 @@ use crate::Inspector;
 #[cfg(feature = "profiler")]
 use crate::profiler;
 use crate::{
-    INACTIVE_SPRITE_INTERVAL, SpriteAnimation,
+    INACTIVE_SPRITE_INTERVAL, SceneAnimation, SpriteAnimation, sprite_clock,
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, TooltipAnchor, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow,
     Capslock, Context, Corners, CursorHideMode, CursorStyle, Decorations, DevicePixels,
@@ -1234,6 +1234,8 @@ pub struct Window {
     /// Whether the last drawn scene holds sprites that move by themselves and the renderer plays them: the active
     /// window then presents the scene it has on every display tick.
     animating: Rc<Cell<bool>>,
+    /// The task that presents a scene holding only a blink at each toggle of it, and the blink it follows.
+    blink_present: Option<(SpriteAnimation, Task<()>)>,
     /// What a draw of this window has cost lately, smoothed ([`Window::draw_cost`]).
     draw_cost: Duration,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
@@ -2125,6 +2127,7 @@ impl Window {
             hovered,
             needs_present,
             animating,
+            blink_present: None,
             draw_cost: Duration::ZERO,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -3465,8 +3468,9 @@ impl Window {
         }
         self.needs_present.set(true);
         let summary = self.rendered_frame.scene.summary();
-        self.animating
-            .set(summary.has_animations && self.animates_sprites());
+        let animation = if self.animates_sprites() { summary.animation } else { SceneAnimation::Still };
+        self.animating.set(animation == SceneAnimation::Continuous);
+        self.follow_blink(animation, cx);
 
         #[cfg(feature = "profiler")]
         {
@@ -4110,6 +4114,62 @@ impl Window {
         let result = f(self);
         self.sprite_animation = previous;
         result
+    }
+
+    /// Presents the scene again at each toggle of the blink that is all the scene holds, and drops the task when the scene
+    /// holds something else. A blink changes only at its toggles, so the window needs no frame between them.
+    fn follow_blink(&mut self, animation: SceneAnimation, cx: &mut App) {
+        let SceneAnimation::Stepped(blink) = animation else {
+            self.blink_present = None;
+            return;
+        };
+        if self.blink_present.as_ref().is_some_and(|(followed, _)| *followed == blink) {
+            return;
+        }
+        let task = self.spawn(cx, async move |cx| {
+            while let Some(wait) = blink.next_toggle(sprite_clock()) {
+                cx.background_executor().timer(wait).await;
+                let alive = cx.update(|window, _| {
+                    window.needs_present.set(true);
+                    window.platform_window.schedule_frame();
+                    window.invalidator.wake_platform();
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        });
+        self.blink_present = Some((blink, task));
+    }
+
+    /// Paints a rectangle of `color` as a sprite, which the renderer can move or blink by itself
+    /// ([`Self::with_sprite_animation`]): under a [`SpriteAnimation::blink`] it is a caret. The bounds are not snapped, as
+    /// a quad's are not. Only a renderer that plays sprite animations ([`Self::animates_sprites`]) fills the bounds: paint
+    /// a quad elsewhere.
+    pub fn paint_solid_sprite(&mut self, bounds: Bounds<Pixels>, color: Hsla) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        let element_opacity = self.element_opacity();
+        let params = RenderSvgParams {
+            path: "gpui/solid-sprite".into(),
+            size: Size { width: DevicePixels(1), height: DevicePixels(1) },
+        };
+        let Some(tile) = self.sprite_atlas.get_or_insert_with(params.into(), &mut || {
+            Ok(Some((Size { width: DevicePixels(1), height: DevicePixels(1) }, Cow::Owned(vec![255]))))
+        })?
+        else {
+            return Ok(());
+        };
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(MonochromeSprite {
+            order: 0,
+            animation: self.sprite_animation,
+            bounds: bounds.scale(self.scale_factor),
+            content_mask,
+            color: color.opacity(element_opacity),
+            tile,
+            transformation: TransformationMatrix::unit(),
+        });
+        Ok(())
     }
 
     /// Whether this window's renderer plays [`SpriteAnimation`]s.
