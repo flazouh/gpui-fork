@@ -724,9 +724,11 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
   TransformationMatrix transformation = sprite.transformation;
   float4 color = hsla_to_rgba(sprite.color);
   uint kind = sprite.animation & 3u;
-  if (kind == 3u) {
+  if (kind == 3u && ((sprite.animation >> 2) & 1u) == 1u) {
+    color.a *= animation_progress(sprite.animation, *animation_clock) < 0.5 ? 1. : 0.;
+  } else if (kind == 3u) {
     float travelled = slide_eased(*slide, slide_progress(sprite.animation, *animation_clock));
-    float distance = float((sprite.animation >> 2) & 511u);
+    float distance = float((sprite.animation >> 3) & 255u);
     bool arrives = ((sprite.animation >> 11) & 1u) == 1u;
     transformation.translation[1] += arrives ? distance * (1. - travelled) : -distance * travelled;
   } else if (kind != 0u) {

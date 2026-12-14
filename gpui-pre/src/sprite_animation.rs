@@ -95,15 +95,17 @@ const SWEEP_KIND: u32 = 2;
 const SLIDE_KIND: u32 = 3;
 const STEPS: u32 = 1 << 10;
 const PERIOD_UNIT_MS: u128 = 10;
-const SLIDE_REACH: u32 = (1 << 9) - 1;
+const BLINK_BIT: u32 = 1 << 2;
+const SLIDE_REACH: u32 = (1 << 8) - 1;
 const SLIDE_WRAP_MS: u128 = STEPS as u128 * PERIOD_UNIT_MS;
 
 /// What a sprite does by itself, as the shader reads it: from the lowest bit, 2 bits of kind, then 10 bits each of
 /// where along the content the sprite is, how far into its period the animation is when the clock is at zero, and the
 /// period in tens of milliseconds (at most 10.23 s). Zero is a sprite that stands still.
 ///
-/// A slide reads the same bits as: 9 bits of distance in device pixels and a bit for whether it arrives, then the start
-/// of the move in tens of milliseconds on the clock modulo 10.24 s, and the duration in tens of milliseconds.
+/// Kind 3 has two forms, told by the bit after the kind. A blink (bit set) reads the period and phase as a spin does.
+/// A slide reads: 8 bits of distance in device pixels and a bit for whether it arrives, then the start of the move in tens
+/// of milliseconds on the clock modulo 10.24 s, and the duration in tens of milliseconds.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct SpriteAnimation(u32);
@@ -121,6 +123,16 @@ impl SpriteAnimation {
     /// where across the content the sprite is, from 0 to 1. See [`SweepProfile`].
     pub fn sweep(period: Duration, elapsed: Duration, at: f32) -> Self {
         Self::new(SWEEP_KIND, at, period, elapsed, sprite_clock())
+    }
+
+    /// Shows for the first half of each `period` and hides for the second, `elapsed` into its period now: the blink of a
+    /// caret. The renderer plays it with no frame asked.
+    pub fn blink(period: Duration, elapsed: Duration) -> Self {
+        Self::blink_at(period, elapsed, sprite_clock())
+    }
+
+    fn blink_at(period: Duration, elapsed: Duration, clock: Duration) -> Self {
+        Self(Self::new(SLIDE_KIND, 0., period, elapsed, clock).0 | BLINK_BIT)
     }
 
     /// Leaves its place: moves up by `distance` device pixels once, on the easing of [`SlideProfile`] over `duration`
@@ -142,7 +154,7 @@ impl SpriteAnimation {
         let started = (clock.as_millis() as i128 - elapsed.as_millis() as i128).rem_euclid(SLIDE_WRAP_MS as i128);
         let start = (started / PERIOD_UNIT_MS as i128) as u32;
         let distance = distance.clamp(0., SLIDE_REACH as f32).round() as u32;
-        Self(SLIDE_KIND | (distance << 2) | ((arrives as u32) << 11) | (start << 12) | ((duration as u32) << 22))
+        Self(SLIDE_KIND | (distance << 3) | ((arrives as u32) << 11) | (start << 12) | ((duration as u32) << 22))
     }
 
     /// Whether the sprite stands still.
@@ -174,7 +186,7 @@ mod tests {
 
     /// The shader's arithmetic for a slide: how far it has come, from 0 to 1, its distance in pixels and whether it arrives.
     fn slide_progress(word: u32, clock_ms: u64) -> (f64, u32, bool) {
-        let distance = (word >> 2) & 511;
+        let distance = (word >> 3) & 255;
         let arrives = (word >> 11) & 1 == 1;
         let start = u64::from((word >> 12) & 1023) * 10;
         let duration = u64::from((word >> 22) & 1023) * 10;
@@ -193,6 +205,21 @@ mod tests {
                     assert!((at - elapsed as f64 / 500.).abs() < 0.02, "at its start, clock {clock} elapsed {elapsed}");
                     assert_eq!(slide_progress(word.0, clock + 500 - elapsed).0, 1., "done after its duration");
                     assert_eq!(slide_progress(word.0, clock + 9_000).0, 1., "and still done 9 s on");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_blink_shows_for_half_its_period_from_when_it_is_asked_for_and_is_not_a_slide() {
+        for clock in [0u64, 333, 10_235, 86_400_000, 4_000_000_000] {
+            for elapsed in [0u64, 250, 780] {
+                let word = SpriteAnimation::blink_at(Duration::from_millis(1000), Duration::from_millis(elapsed), Duration::from_millis(clock)).0;
+                assert_eq!(word & 3, 3);
+                assert_eq!((word >> 2) & 1, 1, "told from a slide");
+                for ahead in [30u64, 170, 330, 610, 770, 970] {
+                    let shown = progress(word, clock + ahead) < 0.5;
+                    assert_eq!(shown, (elapsed + ahead) % 1000 < 500, "clock {clock} elapsed {elapsed} ahead {ahead}");
                 }
             }
         }
