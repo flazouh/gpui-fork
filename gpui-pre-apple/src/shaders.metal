@@ -640,6 +640,41 @@ struct SpriteSweep {
   float fall;
 };
 
+struct SpriteSlide {
+  float x1;
+  float y1;
+  float x2;
+  float y2;
+};
+
+static float bezier_axis(float a, float b, float t) {
+  float u = 1. - t;
+  return 3. * u * u * t * a + 3. * u * t * t * b + t * t * t;
+}
+
+// CSS `cubic-bezier(x1, y1, x2, y2)` at `x`, by bisection: the curve Ace's `motion::cubic_bezier` draws.
+static float slide_eased(SpriteSlide curve, float x) {
+  float lo = 0.;
+  float hi = 1.;
+  for (int i = 0; i < 24; i++) {
+    float mid = (lo + hi) / 2.;
+    if (bezier_axis(curve.x1, curve.x2, mid) < x) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+  return bezier_axis(curve.y1, curve.y2, (lo + hi) / 2.);
+}
+
+// How far a slide has come, from 0 to 1: see gpui's `SpriteAnimation::slide` for the bits. Done stays at 1.
+static float slide_progress(uint animation, uint clock_ms) {
+  uint start_ms = ((animation >> 12) & 1023u) * 10u;
+  uint duration_ms = ((animation >> 22) & 1023u) * 10u;
+  uint since = (clock_ms % 10240u + 10240u - start_ms) % 10240u;
+  return since < duration_ms ? float(since) / float(duration_ms) : 1.;
+}
+
 // How far into its period a sprite's animation is, from 0 to 1: see gpui's `SpriteAnimation` for the bits.
 static float animation_progress(uint animation, uint clock_ms) {
   uint period_ms = ((animation >> 22) & 1023u) * 10u;
@@ -682,13 +717,19 @@ vertex MonochromeSpriteVertexOutput monochrome_sprite_vertex(
     constant Size_DevicePixels *atlas_size
     [[buffer(SpriteInputIndex_AtlasTextureSize)]],
     constant uint *animation_clock [[buffer(SpriteInputIndex_AnimationClock)]],
-    constant SpriteSweep *sweep [[buffer(SpriteInputIndex_SweepProfile)]]) {
+    constant SpriteSweep *sweep [[buffer(SpriteInputIndex_SweepProfile)]],
+    constant SpriteSlide *slide [[buffer(SpriteInputIndex_SlideProfile)]]) {
   float2 unit_vertex = unit_vertices[unit_vertex_id];
   MonochromeSprite sprite = sprites[sprite_id];
   TransformationMatrix transformation = sprite.transformation;
   float4 color = hsla_to_rgba(sprite.color);
   uint kind = sprite.animation & 3u;
-  if (kind != 0u) {
+  if (kind == 3u) {
+    float travelled = slide_eased(*slide, slide_progress(sprite.animation, *animation_clock));
+    float distance = float((sprite.animation >> 2) & 511u);
+    bool arrives = ((sprite.animation >> 11) & 1u) == 1u;
+    transformation.translation[1] += arrives ? distance * (1. - travelled) : -distance * travelled;
+  } else if (kind != 0u) {
     float progress = animation_progress(sprite.animation, *animation_clock);
     if (kind == 1u) {
       float2 centre = float2(sprite.bounds.origin.x + sprite.bounds.size.width / 2.,

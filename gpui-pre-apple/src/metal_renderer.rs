@@ -7,7 +7,7 @@ use cocoa::{
     quartzcore::AutoresizingMask,
 };
 use gpui::{
-    SweepProfile, sprite_clock, sweep_profile,
+    SlideProfile, SweepProfile, slide_profile, sprite_clock, sweep_profile,
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, PaintSurface, Path, Point,
     PrimitiveBatch, ScaledPixels, Scene, Size, point, size,
 };
@@ -1146,6 +1146,12 @@ impl MetalRenderer {
             mem::size_of_val(&sweep) as u64,
             &sweep as *const SweepProfile as *const _,
         );
+        let slide = slide_profile();
+        command_encoder.set_vertex_bytes(
+            SpriteInputIndex::SlideProfile as u64,
+            mem::size_of_val(&slide) as u64,
+            &slide as *const SlideProfile as *const _,
+        );
 
         command_encoder.draw_primitives_instanced_base_instance(
             metal::MTLPrimitiveType::Triangle,
@@ -1679,6 +1685,7 @@ enum SpriteInputIndex {
     AtlasTexture = 4,
     AnimationClock = 5,
     SweepProfile = 6,
+    SlideProfile = 7,
 }
 
 #[repr(C)]

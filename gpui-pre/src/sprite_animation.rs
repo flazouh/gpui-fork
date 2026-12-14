@@ -15,6 +15,7 @@ pub const INACTIVE_SPRITE_INTERVAL: Duration = Duration::from_millis(250);
 
 static EPOCH: LazyLock<Instant> = LazyLock::new(Instant::now);
 static SWEEP: OnceLock<SweepProfile> = OnceLock::new();
+static SLIDE: OnceLock<SlideProfile> = OnceLock::new();
 
 /// The time the renderer plays animated sprites at.
 pub fn sprite_clock() -> Duration {
@@ -57,14 +58,52 @@ pub fn sweep_profile() -> SweepProfile {
     SWEEP.get().copied().unwrap_or_default()
 }
 
+/// How a slide eases: a CSS `cubic-bezier(x1, y1, x2, y2)` from the start of the move to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(C)]
+pub struct SlideProfile {
+    pub x1: f32,
+    pub y1: f32,
+    pub x2: f32,
+    pub y2: f32,
+}
+
+impl Default for SlideProfile {
+    /// `cubic-bezier(.16, 1, .3, 1)`, an ease out.
+    fn default() -> Self {
+        Self {
+            x1: 0.16,
+            y1: 1.,
+            x2: 0.3,
+            y2: 1.,
+        }
+    }
+}
+
+/// Sets the easing of every slide of the app. The first call counts.
+pub fn set_slide_profile(profile: SlideProfile) {
+    SLIDE.set(profile).ok();
+}
+
+/// The easing in force.
+pub fn slide_profile() -> SlideProfile {
+    SLIDE.get().copied().unwrap_or_default()
+}
+
 const SPIN: u32 = 1;
 const SWEEP_KIND: u32 = 2;
+const SLIDE_KIND: u32 = 3;
 const STEPS: u32 = 1 << 10;
 const PERIOD_UNIT_MS: u128 = 10;
+const SLIDE_REACH: u32 = (1 << 9) - 1;
+const SLIDE_WRAP_MS: u128 = STEPS as u128 * PERIOD_UNIT_MS;
 
 /// What a sprite does by itself, as the shader reads it: from the lowest bit, 2 bits of kind, then 10 bits each of
 /// where along the content the sprite is, how far into its period the animation is when the clock is at zero, and the
 /// period in tens of milliseconds (at most 10.23 s). Zero is a sprite that stands still.
+///
+/// A slide reads the same bits as: 9 bits of distance in device pixels and a bit for whether it arrives, then the start
+/// of the move in tens of milliseconds on the clock modulo 10.24 s, and the duration in tens of milliseconds.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct SpriteAnimation(u32);
@@ -82,6 +121,28 @@ impl SpriteAnimation {
     /// where across the content the sprite is, from 0 to 1. See [`SweepProfile`].
     pub fn sweep(period: Duration, elapsed: Duration, at: f32) -> Self {
         Self::new(SWEEP_KIND, at, period, elapsed, sprite_clock())
+    }
+
+    /// Leaves its place: moves up by `distance` device pixels once, on the easing of [`SlideProfile`] over `duration`
+    /// (at most 10.23 s), `elapsed` into its motion now, and stays there. Paint the content where it rests: a glyph or
+    /// SVG painted outside its clip is dropped, so the renderer cannot move it in. Draw the content again before 10.24 s
+    /// after the start, or the move plays again. The clip of the sprite does not move.
+    pub fn slide_out(distance: f32, duration: Duration, elapsed: Duration) -> Self {
+        Self::slide_at(distance, false, duration, elapsed, sprite_clock())
+    }
+
+    /// Arrives at its place: starts `distance` device pixels below it and moves up to it once, as [`Self::slide_out`]
+    /// leaves.
+    pub fn slide_in(distance: f32, duration: Duration, elapsed: Duration) -> Self {
+        Self::slide_at(distance, true, duration, elapsed, sprite_clock())
+    }
+
+    fn slide_at(distance: f32, arrives: bool, duration: Duration, elapsed: Duration, clock: Duration) -> Self {
+        let duration = (duration.as_millis() / PERIOD_UNIT_MS).clamp(1, (STEPS - 1) as u128);
+        let started = (clock.as_millis() as i128 - elapsed.as_millis() as i128).rem_euclid(SLIDE_WRAP_MS as i128);
+        let start = (started / PERIOD_UNIT_MS as i128) as u32;
+        let distance = distance.clamp(0., SLIDE_REACH as f32).round() as u32;
+        Self(SLIDE_KIND | (distance << 2) | ((arrives as u32) << 11) | (start << 12) | ((duration as u32) << 22))
     }
 
     /// Whether the sprite stands still.
@@ -109,6 +170,38 @@ mod tests {
         let period = u64::from((word >> 22) & 1023) * 10;
         let phase = f64::from((word >> 12) & 1023) / 1024.;
         ((clock_ms % period) as f64 / period as f64 + phase).fract()
+    }
+
+    /// The shader's arithmetic for a slide: how far it has come, from 0 to 1, its distance in pixels and whether it arrives.
+    fn slide_progress(word: u32, clock_ms: u64) -> (f64, u32, bool) {
+        let distance = (word >> 2) & 511;
+        let arrives = (word >> 11) & 1 == 1;
+        let start = u64::from((word >> 12) & 1023) * 10;
+        let duration = u64::from((word >> 22) & 1023) * 10;
+        let since = (clock_ms % 10240 + 10240 - start) % 10240;
+        (if since < duration { since as f64 / duration as f64 } else { 1. }, distance, arrives)
+    }
+
+    #[test]
+    fn a_slide_starts_when_asked_runs_its_duration_and_stays_at_its_end() {
+        for arrives in [false, true] {
+            for clock in [0u64, 7, 10_235, 86_400_000, 4_000_000_000] {
+                for elapsed in [0u64, 100, 499] {
+                    let word = SpriteAnimation::slide_at(17.6, arrives, Duration::from_millis(500), Duration::from_millis(elapsed), Duration::from_millis(clock));
+                    let (at, distance, flag) = slide_progress(word.0, clock);
+                    assert_eq!((distance, flag), (18, arrives));
+                    assert!((at - elapsed as f64 / 500.).abs() < 0.02, "at its start, clock {clock} elapsed {elapsed}");
+                    assert_eq!(slide_progress(word.0, clock + 500 - elapsed).0, 1., "done after its duration");
+                    assert_eq!(slide_progress(word.0, clock + 9_000).0, 1., "and still done 9 s on");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_slide_is_not_a_still_sprite() {
+        assert!(!SpriteAnimation::slide_out(10., Duration::from_millis(500), Duration::ZERO).is_still());
+        assert!(!SpriteAnimation::slide_in(10., Duration::from_millis(500), Duration::ZERO).is_still());
     }
 
     #[test]
